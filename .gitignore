@@ -1,0 +1,21 @@
+# Data
+prospects.csv
+*.csv
+!prospects_template.csv
+
+# State
+meta_ads_state.json
+__pycache__/
+*.pyc
+
+# Environment
+.env
+.env.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# OpenClaw
+.openclaw/
+memory/
