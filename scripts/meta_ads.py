@@ -14,6 +14,8 @@ Usage:
     python meta_ads.py set-placements --adset-id ID --keep "facebook_feed,instagram_feed,instagram_stories"
     python meta_ads.py pause-campaign --id ID
     python meta_ads.py create-campaign --name NAME --daily-budget AMOUNT
+    python meta_ads.py calendly-report [--days 30]
+    python meta_ads.py autosync [--target-cpl 15] [--max-daily 200] [--min-daily 20] [--dry-run]
 """
 
 import csv
@@ -30,6 +32,7 @@ META_CONFIG = {
     "page_id": os.environ.get("META_PAGE_ID", ""),
     "instagram_account_id": os.environ.get("META_INSTAGRAM_ACCOUNT_ID", ""),
     "access_token": os.environ.get("META_ACCESS_TOKEN", ""),
+    "calendly_token": os.environ.get("CALENDLY_TOKEN", ""),
 }
 
 CSV_PATH = os.path.expanduser("~/.clawdbot/workspace/prospects.csv")
@@ -459,6 +462,195 @@ def create_campaign(name, daily_budget_usd, objective="OUTCOME_LEADS"):
     return campaign_id
 
 
+def calendly_report(days=30):
+    """Pull Calendly bookings, match UTM campaign IDs to Meta campaigns, show cost per booked call."""
+    token = META_CONFIG["calendly_token"]
+    if not token:
+        print("Error: CALENDLY_TOKEN not set. Run: export CALENDLY_TOKEN='your-token'")
+        return
+
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Get user URI
+    me = requests.get("https://api.calendly.com/users/me", headers=headers).json()
+    if "resource" not in me:
+        print(f"Calendly auth failed: {me}")
+        return
+    user_uri = me["resource"]["uri"]
+
+    # Date range
+    from datetime import timedelta
+    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00Z")
+    until = datetime.now().strftime("%Y-%m-%dT23:59:59Z")
+
+    # Fetch events
+    events = []
+    url = "https://api.calendly.com/scheduled_events"
+    params = {"user": user_uri, "min_start_time": since, "max_start_time": until,
+              "count": 100, "status": "active"}
+    while url:
+        r = requests.get(url, headers=headers, params=params)
+        data = r.json()
+        events.extend(data.get("collection", []))
+        url = data.get("pagination", {}).get("next_page")
+        params = {}
+
+    if not events:
+        print(f"No bookings in the last {days} days.")
+        return
+
+    # Fetch invitee UTM data
+    bookings = []
+    for event in events:
+        event_uuid = event["uri"].split("/")[-1]
+        inv_r = requests.get(
+            f"https://api.calendly.com/scheduled_events/{event_uuid}/invitees",
+            headers=headers
+        )
+        for inv in inv_r.json().get("collection", []):
+            tracking = inv.get("tracking", {})
+            bookings.append({
+                "date": event["start_time"][:10],
+                "name": inv.get("name", "?"),
+                "email": inv.get("email", "?"),
+                "utm_source": tracking.get("utm_source", ""),
+                "utm_campaign": tracking.get("utm_campaign", ""),
+            })
+
+    # Get Meta campaign names for any campaign IDs found
+    campaign_ids = {b["utm_campaign"] for b in bookings if b["utm_campaign"]}
+    campaign_names = {}
+    for cid in campaign_ids:
+        r = api_call(cid, params={"fields": "name"})
+        if r:
+            campaign_names[cid] = r.get("name", cid)
+
+    # Get Meta spend per campaign for the same period
+    spend_by_campaign = {}
+    r = requests.get(
+        f"{BASE_URL}/{META_CONFIG['ad_account_id']}/insights",
+        params={
+            "fields": "campaign_id,campaign_name,spend",
+            "time_range": json.dumps({"since": since[:10], "until": until[:10]}),
+            "level": "campaign",
+            "access_token": META_CONFIG["access_token"],
+        }
+    ).json()
+    for row in r.get("data", []):
+        spend_by_campaign[row["campaign_id"]] = {
+            "name": row["campaign_name"],
+            "spend": float(row.get("spend", 0)),
+        }
+
+    # Tally bookings per campaign
+    from collections import Counter
+    booking_counts = Counter(b["utm_campaign"] or "organic/direct" for b in bookings)
+
+    print(f"\n=== CALENDLY REPORT — Last {days} days ===\n")
+    print(f"Total bookings: {len(bookings)}\n")
+
+    print(f"{'Source/Campaign':<45} {'Bookings':>8} {'Spend':>9} {'Cost/Call':>10}")
+    print("-" * 76)
+
+    for campaign_key, count in booking_counts.most_common():
+        if campaign_key == "organic/direct":
+            print(f"{'organic / direct':<45} {count:>8} {'—':>9} {'—':>10}")
+        else:
+            name = campaign_names.get(campaign_key, campaign_key)[:43]
+            spend_info = spend_by_campaign.get(campaign_key, {})
+            spend = spend_info.get("spend", 0)
+            cpc = spend / count if count else 0
+            spend_str = f"£{spend:.2f}"
+            cpc_str = f"£{cpc:.2f}"
+            print(f"{name:<45} {count:>8} {spend_str:>9} {cpc_str:>10}")
+
+    print(f"\n--- All bookings ---")
+    print(f"{'Date':<12} {'Name':<28} {'Email':<35} {'Source':<6} {'Campaign'}")
+    print("-" * 110)
+    for b in sorted(bookings, key=lambda x: x["date"]):
+        src = b["utm_source"] or "direct"
+        camp_name = campaign_names.get(b["utm_campaign"], b["utm_campaign"] or "—")[:30]
+        print(f"{b['date']:<12} {b['name'][:27]:<28} {b['email'][:34]:<35} {src[:5]:<6} {camp_name}")
+
+
+def autosync(target_cpl=15.0, max_daily=200.0, min_daily=20.0, dry_run=False):
+    """Auto-adjust budgets based on CPL performance over last 3 days."""
+    account = META_CONFIG["ad_account_id"]
+
+    # Get all active ad sets with budgets
+    r = api_call(f"{account}/adsets", params={
+        "fields": "id,name,status,daily_budget,bid_amount,bid_strategy,campaign_id",
+        "limit": 50,
+    })
+    if not r:
+        return
+
+    adsets = [a for a in r.get("data", []) if a.get("status") == "ACTIVE" and a.get("daily_budget")]
+
+    print(f"\n=== AUTOSYNC — Target CPL: £{target_cpl} | Budget range: £{min_daily}–£{max_daily}/day ===")
+    print(f"{'Ad Set':<40} {'Current':>9} {'3d CPL':>8} {'Action':<30} {'New Budget':>10}")
+    print("-" * 105)
+
+    for adset in adsets:
+        adset_id = adset["id"]
+        name = adset["name"][:38]
+        current_budget = float(adset["daily_budget"]) / 100
+
+        # Get CPL over last 3 days
+        ins = api_call(f"{adset_id}/insights", params={
+            "fields": "spend,actions",
+            "date_preset": "last_3d",
+        })
+        if not ins or not ins.get("data"):
+            print(f"{name:<40} £{current_budget:>7.2f} {'no data':>8} {'—':<30} {'—':>10}")
+            continue
+
+        d = ins["data"][0]
+        spend_3d = float(d.get("spend", 0))
+        leads_3d = leads_from_actions(d.get("actions", []))
+        cpl = spend_3d / leads_3d if leads_3d else None
+
+        if cpl is None:
+            cpl_str = "no leads"
+            action = "no data — skip"
+            new_budget = current_budget
+        elif cpl < target_cpl * 0.8:
+            # Performing well — increase 20%, stay within max
+            new_budget = min(current_budget * 1.2, max_daily)
+            action = f"CPL £{cpl:.2f} < £{target_cpl*0.8:.0f} — increase 20%"
+        elif cpl > target_cpl * 1.67:
+            # Very expensive — pause
+            new_budget = 0
+            action = f"CPL £{cpl:.2f} > £{target_cpl*1.67:.0f} — PAUSE"
+        elif cpl > target_cpl * 1.2:
+            # Getting pricey — decrease 20%, stay above min
+            new_budget = max(current_budget * 0.8, min_daily)
+            action = f"CPL £{cpl:.2f} > £{target_cpl*1.2:.0f} — decrease 20%"
+        else:
+            # Within range — leave it
+            new_budget = current_budget
+            action = f"CPL £{cpl:.2f} — on target, no change"
+            cpl_str = f"£{cpl:.2f}"
+            print(f"{name:<40} £{current_budget:>7.2f} {cpl_str:>8} {action:<30} {'—':>10}")
+            continue
+
+        cpl_str = f"£{cpl:.2f}" if cpl is not None else "no leads"
+        new_str = "PAUSE" if new_budget == 0 else f"£{new_budget:.2f}"
+        print(f"{name:<40} £{current_budget:>7.2f} {cpl_str:>8} {action:<30} {new_str:>10}")
+
+        if not dry_run:
+            if new_budget == 0:
+                # Pause the campaign
+                pause_campaign(adset["campaign_id"])
+            elif new_budget != current_budget:
+                set_budget(adset_id, new_budget)
+
+    if dry_run:
+        print("\n[DRY RUN] No changes made. Remove --dry-run to apply.")
+    else:
+        print("\nDone. Changes applied.")
+
+
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
@@ -546,6 +738,17 @@ if __name__ == "__main__":
         name = get_arg("--name", "Prospect Targeting")
         budget = get_arg("--daily-budget", 20.0)
         create_campaign(name, budget)
+
+    elif command == "calendly-report":
+        calendly_report(days=int(get_arg("--days", 30)))
+
+    elif command == "autosync":
+        autosync(
+            target_cpl=float(get_arg("--target-cpl", 15)),
+            max_daily=float(get_arg("--max-daily", 200)),
+            min_daily=float(get_arg("--min-daily", 20)),
+            dry_run="--dry-run" in sys.argv,
+        )
 
     else:
         print(f"Unknown command: {command}")
