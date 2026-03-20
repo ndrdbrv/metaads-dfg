@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
-"""Meta Ads Manager — Upload audiences and manage campaigns via Meta Marketing API.
+"""Meta Ads Manager — Full campaign and audience management via Meta Marketing API.
 
 Usage:
-    python meta_ads.py upload-audience [--min-units N]
-    python meta_ads.py create-campaign --name NAME --daily-budget AMOUNT
-    python meta_ads.py update-audience
+    python meta_ads.py status [--days 7] [--campaign-id ID]
+    python meta_ads.py breakdown [--days 30] [--campaign-id ID]
     python meta_ads.py list-campaigns
-    python meta_ads.py status [--campaign-id ID]
+    python meta_ads.py list-audiences
+    python meta_ads.py upload-audience [--file PATH] [--name NAME] [--min-units N]
+    python meta_ads.py update-audience
+    python meta_ads.py create-lookalike --audience-id ID --country US [--ratio 0.01]
+    python meta_ads.py add-audience --adset-id ID --audience-id ID
+    python meta_ads.py set-budget --adset-id ID --daily AMOUNT [--cost-cap AMOUNT]
+    python meta_ads.py set-placements --adset-id ID --keep "facebook_feed,instagram_feed,instagram_stories"
+    python meta_ads.py pause-campaign --id ID
+    python meta_ads.py create-campaign --name NAME --daily-budget AMOUNT
 """
 
 import csv
@@ -14,13 +21,11 @@ import hashlib
 import json
 import os
 import sys
-import time
 import requests
 from datetime import datetime
 
 # ── Config ───────────────────────────────────────────────────────────────────
 META_CONFIG = {
-    "app_id": os.environ.get("META_APP_ID", ""),
     "ad_account_id": os.environ.get("META_AD_ACCOUNT_ID", ""),
     "page_id": os.environ.get("META_PAGE_ID", ""),
     "instagram_account_id": os.environ.get("META_INSTAGRAM_ACCOUNT_ID", ""),
@@ -32,16 +37,25 @@ STATE_PATH = os.path.expanduser("~/.clawdbot/workspace/meta_ads_state.json")
 API_VERSION = "v22.0"
 BASE_URL = f"https://graph.facebook.com/{API_VERSION}"
 
+PLACEMENT_MAP = {
+    "facebook_feed":       ("facebook", "feed"),
+    "facebook_reels":      ("facebook", "facebook_reels"),
+    "instagram_feed":      ("instagram", "stream"),
+    "instagram_stories":   ("instagram", "story"),
+    "instagram_reels":     ("instagram", "instagram_reels"),
+    "instream_video":      ("facebook", "instream_video"),
+    "messenger_inbox":     ("messenger", "messenger_inbox"),
+    "audience_network":    ("audience_network", "classic"),
+}
+
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 def api_call(endpoint, params=None, method="GET", post_data=None):
-    """Make a Meta Graph API call."""
     url = f"{BASE_URL}/{endpoint}"
     if params is None:
         params = {}
     params["access_token"] = META_CONFIG["access_token"]
-
     try:
         if method == "GET":
             resp = requests.get(url, params=params)
@@ -50,15 +64,14 @@ def api_call(endpoint, params=None, method="GET", post_data=None):
             if post_data:
                 data.update(post_data)
             resp = requests.post(url, data=data)
-
         resp.raise_for_status()
         return resp.json()
-    except requests.exceptions.HTTPError as e:
+    except requests.exceptions.HTTPError:
         try:
-            error_json = resp.json()
-            print(f"API Error: {error_json.get('error', {}).get('message', str(e))}")
-        except (ValueError, AttributeError):
-            print(f"API Error: {e}")
+            err = resp.json().get("error", {})
+            print(f"API Error: {err.get('message', resp.text)}")
+        except Exception:
+            print(f"API Error: {resp.text}")
         return None
 
 
@@ -75,117 +88,332 @@ def save_state(state):
 
 
 def hash_email(email):
-    """SHA-256 hash an email for Meta Custom Audience."""
     return hashlib.sha256(email.strip().lower().encode()).hexdigest()
 
 
-def read_prospects(min_units=0):
-    """Read prospects from CSV, optionally filtering by minimum units."""
+def get_arg(flag, default=None):
+    if flag in sys.argv:
+        idx = sys.argv.index(flag)
+        if idx + 1 < len(sys.argv):
+            return sys.argv[idx + 1]
+    return default
+
+
+def leads_from_actions(actions):
+    return int(next((a["value"] for a in actions if a["action_type"] == "lead"), 0))
+
+
+# ── Commands ─────────────────────────────────────────────────────────────────
+
+def status(campaign_id=None, days=7):
+    """Show performance for all active campaigns."""
+    account = META_CONFIG["ad_account_id"]
+
+    if campaign_id:
+        campaign_ids = [campaign_id]
+    else:
+        r = api_call(f"{account}/campaigns", params={"fields": "id,name,status", "limit": 50})
+        if not r:
+            return
+        campaign_ids = [c["id"] for c in r.get("data", []) if c["status"] == "ACTIVE"]
+
+    print(f"\nCampaign Performance — Last {days} days\n")
+    print(f"{'Campaign':<40} {'Spend':>8} {'Leads':>6} {'CPL':>8} {'CTR':>7} {'CPC':>7} {'Impr':>8}")
+    print("-" * 90)
+
+    for cid in campaign_ids:
+        r = api_call(f"{cid}/insights", params={
+            "fields": "campaign_name,spend,impressions,clicks,ctr,cpc,actions",
+            "date_preset": f"last_{days}d",
+        })
+        if not r or not r.get("data"):
+            continue
+        d = r["data"][0]
+        spend = float(d.get("spend", 0))
+        leads = leads_from_actions(d.get("actions", []))
+        cpl = spend / leads if leads else 0
+        ctr = float(d.get("ctr", 0))
+        cpc = float(d.get("cpc", 0)) if d.get("cpc") else 0
+        impressions = int(d.get("impressions", 0))
+        name = d.get("campaign_name", cid)[:38]
+        cpl_str = f"${cpl:.2f}" if leads else "-"
+        print(f"{name:<40} ${spend:>7.2f} {leads:>6} {cpl_str:>8} {ctr:>6.2f}% ${cpc:>5.2f} {impressions:>8}")
+
+
+def breakdown(campaign_id=None, days=30):
+    """Full breakdown by placement, age/gender, country, week-on-week."""
+    if not campaign_id:
+        state = load_state()
+        campaigns = state.get("campaigns", [])
+        if campaigns:
+            campaign_id = campaigns[-1]["campaign_id"]
+        else:
+            print("No campaign ID. Use --campaign-id ID")
+            return
+
+    preset = f"last_{days}d"
+
+    # Placement
+    r = api_call(f"{campaign_id}/insights", params={
+        "fields": "spend,impressions,clicks,ctr,cpc,actions",
+        "date_preset": preset,
+        "breakdowns": "publisher_platform,platform_position",
+    })
+    print(f"\n=== PLACEMENT BREAKDOWN — Last {days} days ===")
+    print(f"{'Placement':<45} {'Spend':>8} {'Leads':>6} {'CPL':>8} {'CTR':>7} {'CPC':>7} {'Impr':>8}")
+    print("-" * 95)
+    rows = []
+    for d in (r or {}).get("data", []):
+        placement = f"{d.get('publisher_platform')}/{d.get('platform_position')}"
+        spend = float(d.get("spend", 0))
+        leads = leads_from_actions(d.get("actions", []))
+        cpl = spend / leads if leads else 0
+        rows.append((placement, spend, leads, cpl, float(d.get("ctr", 0)), float(d.get("cpc", 0) or 0), int(d.get("impressions", 0))))
+    for row in sorted(rows, key=lambda x: -x[2]):
+        cpl_str = f"${row[3]:.2f}" if row[2] else "-"
+        print(f"{row[0]:<45} ${row[1]:>7.2f} {row[2]:>6} {cpl_str:>8} {row[4]:>6.2f}% ${row[5]:>5.2f} {row[6]:>8}")
+
+    # Age/Gender
+    r2 = api_call(f"{campaign_id}/insights", params={
+        "fields": "spend,clicks,actions",
+        "date_preset": preset,
+        "breakdowns": "age,gender",
+    })
+    print(f"\n=== AGE/GENDER BREAKDOWN — Last {days} days ===")
+    print(f"{'Segment':<20} {'Spend':>8} {'Leads':>6} {'CPL':>8}")
+    print("-" * 46)
+    rows2 = []
+    for d in (r2 or {}).get("data", []):
+        spend = float(d.get("spend", 0))
+        leads = leads_from_actions(d.get("actions", []))
+        if spend > 0.5:
+            rows2.append((f"{d['age']} {d['gender']}", spend, leads, spend/leads if leads else 999))
+    for row in sorted(rows2, key=lambda x: -x[2]):
+        cpl_str = f"${row[3]:.2f}" if row[2] else "-"
+        print(f"{row[0]:<20} ${row[1]:>7.2f} {row[2]:>6} {cpl_str:>8}")
+
+    # Country
+    r3 = api_call(f"{campaign_id}/insights", params={
+        "fields": "spend,clicks,actions",
+        "date_preset": preset,
+        "breakdowns": "country",
+    })
+    print(f"\n=== COUNTRY BREAKDOWN — Last {days} days ===")
+    print(f"{'Country':<10} {'Spend':>8} {'Leads':>6} {'CPL':>8}")
+    print("-" * 36)
+    rows3 = []
+    for d in (r3 or {}).get("data", []):
+        spend = float(d.get("spend", 0))
+        leads = leads_from_actions(d.get("actions", []))
+        rows3.append((d["country"], spend, leads, spend/leads if leads else 999))
+    for row in sorted(rows3, key=lambda x: -x[2]):
+        cpl_str = f"${row[3]:.2f}" if row[2] else "-"
+        print(f"{row[0]:<10} ${row[1]:>7.2f} {row[2]:>6} {cpl_str:>8}")
+
+    # Week on week
+    r4 = api_call(f"{campaign_id}/insights", params={
+        "fields": "spend,impressions,clicks,actions",
+        "date_preset": preset,
+        "time_increment": 7,
+    })
+    print(f"\n=== WEEK ON WEEK — Last {days} days ===")
+    print(f"{'Week':<24} {'Spend':>8} {'Leads':>6} {'CPL':>8} {'Clicks':>7}")
+    print("-" * 58)
+    for d in (r4 or {}).get("data", []):
+        spend = float(d.get("spend", 0))
+        leads = leads_from_actions(d.get("actions", []))
+        cpl = spend/leads if leads else 0
+        cpl_str = f"${cpl:.2f}" if leads else "-"
+        week = f"{d['date_start']} → {d['date_stop']}"
+        print(f"{week:<24} ${spend:>7.2f} {leads:>6} {cpl_str:>8} {d.get('clicks',0):>7}")
+
+
+def list_campaigns():
+    r = api_call(f"{META_CONFIG['ad_account_id']}/campaigns", params={
+        "fields": "id,name,status,objective",
+        "limit": 50,
+    })
+    if not r:
+        return
+    print(f"\n{'ID':<22} {'Status':<8} {'Objective':<20} Name")
+    print("-" * 85)
+    for c in r.get("data", []):
+        print(f"{c['id']:<22} {c.get('status','?'):<8} {c.get('objective','?'):<20} {c.get('name','?')}")
+
+
+def list_audiences():
+    r = api_call(f"{META_CONFIG['ad_account_id']}/customaudiences", params={
+        "fields": "id,name,subtype,approximate_count_upper_bound,operation_status",
+        "limit": 50,
+    })
+    if not r:
+        return
+    print(f"\n{'ID':<22} {'Type':<12} {'Size':>10} {'Status':>8}  Name")
+    print("-" * 90)
+    for a in r.get("data", []):
+        count = a.get("approximate_count_upper_bound", "?")
+        count_str = f"{count:,}" if isinstance(count, int) else str(count)
+        status_code = a.get("operation_status", {}).get("code", "?")
+        print(f"{a['id']:<22} {a.get('subtype','?'):<12} {count_str:>10} {status_code:>8}  {a.get('name','?')}")
+
+
+def upload_audience(file_path=None, name=None, min_units=0):
+    file_path = file_path or CSV_PATH
     prospects = []
-    with open(CSV_PATH, "r") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
+    with open(file_path) as f:
+        for row in csv.DictReader(f):
             email = row.get("email", "").strip()
             if not email:
                 continue
-
             units_str = row.get("units_managed", "0").strip()
             try:
                 units = int(units_str.replace(",", "").replace("+", "").replace("-", "").replace(" ", "") or "0")
             except (ValueError, TypeError):
                 units = 0
+            if min_units > 0 and units < min_units:
+                continue
+            prospects.append({"email": email, "email_hash": hash_email(email)})
 
-            prospects.append({
-                "email": email,
-                "email_hash": hash_email(email),
-                "first_name": row.get("first_name", ""),
-                "last_name": row.get("last_name", ""),
-                "company": row.get("company", ""),
-                "units_managed": units,
-            })
-
-    if min_units > 0:
-        prospects = [p for p in prospects if p["units_managed"] >= min_units]
-
-    return prospects
-
-
-# ── Commands ─────────────────────────────────────────────────────────────────
-
-def upload_audience(min_units=0):
-    """Upload prospect emails as a Meta Custom Audience."""
-    prospects = read_prospects(min_units=min_units)
     if not prospects:
-        print("No prospects found matching criteria.")
+        print("No prospects found.")
         return None
 
-    print(f"Found {len(prospects)} prospects" + (f" with {min_units}+ units" if min_units else ""))
-
+    print(f"Found {len(prospects)} prospects")
     state = load_state()
     audience_id = state.get("custom_audience_id")
 
-    if audience_id:
-        print(f"Updating existing audience: {audience_id}")
-    else:
-        # Create new Custom Audience
-        label = f"Prospects" + (f" ({min_units}+ units)" if min_units else "")
+    if not audience_id:
+        label = name or ("Prospects" + (f" ({min_units}+ units)" if min_units else ""))
         result = api_call(
             f"{META_CONFIG['ad_account_id']}/customaudiences",
             method="POST",
             post_data={
                 "name": label,
                 "subtype": "CUSTOM",
-                "description": f"Outreach prospects. {len(prospects)} contacts.",
+                "description": f"{len(prospects)} contacts.",
                 "customer_file_source": "USER_PROVIDED_ONLY",
             },
         )
         if not result:
-            print("Failed to create audience.")
             return None
-
         audience_id = result["id"]
         state["custom_audience_id"] = audience_id
         save_state(state)
         print(f"Created audience: {audience_id}")
+    else:
+        print(f"Updating existing audience: {audience_id}")
 
-    # Upload hashed emails in batches
-    email_hashes = [p["email_hash"] for p in prospects]
-    batch_size = 500
-
-    for i in range(0, len(email_hashes), batch_size):
-        batch = email_hashes[i : i + batch_size]
+    for i in range(0, len(prospects), 500):
+        batch = [p["email_hash"] for p in prospects[i:i+500]]
         payload = json.dumps({"schema": ["EMAIL"], "data": [[h] for h in batch]})
-
-        result = api_call(
-            f"{audience_id}/users",
-            method="POST",
-            post_data={"payload": payload},
-        )
+        result = api_call(f"{audience_id}/users", method="POST", post_data={"payload": payload})
         if result:
-            added = result.get("num_received", len(batch))
-            print(f"  Batch {i // batch_size + 1}: sent {added} emails")
+            print(f"  Batch {i//500 + 1}: {result.get('num_received', len(batch))} uploaded")
         else:
-            print(f"  Batch {i // batch_size + 1}: FAILED")
-
-    print(f"\nDone! Audience '{audience_id}' updated with {len(email_hashes)} hashed emails.")
-    print("Meta will match these to Facebook/Instagram profiles (can take up to 24h).")
+            print(f"  Batch {i//500 + 1}: FAILED")
 
     state["last_upload"] = datetime.now().isoformat()
-    state["total_uploaded"] = len(email_hashes)
-    state["min_units_filter"] = min_units
+    state["total_uploaded"] = len(prospects)
     save_state(state)
+    print(f"\nDone. Audience {audience_id} updated with {len(prospects)} emails.")
     return audience_id
 
 
+def create_lookalike(audience_id, country, ratio=0.01):
+    result = api_call(
+        f"{META_CONFIG['ad_account_id']}/customaudiences",
+        method="POST",
+        post_data={
+            "name": f"Lookalike ({country}, {int(ratio*100)}%) - from {audience_id}",
+            "subtype": "LOOKALIKE",
+            "origin_audience_id": audience_id,
+            "lookalike_spec": json.dumps({
+                "type": "similarity",
+                "starting_ratio": 0,
+                "ratio": ratio,
+                "country": country,
+            }),
+        },
+    )
+    if result:
+        print(f"Created lookalike: {result['id']} ({country}, {int(ratio*100)}%)")
+    return result
+
+
+def add_audience(adset_id, audience_id):
+    r = api_call(adset_id, params={"fields": "targeting"})
+    if not r:
+        return
+    targeting = r.get("targeting", {})
+    audiences = targeting.get("custom_audiences", [])
+    if any(a["id"] == audience_id for a in audiences):
+        print(f"Audience {audience_id} already in ad set.")
+        return
+    audiences.append({"id": audience_id})
+    targeting["custom_audiences"] = audiences
+    result = api_call(adset_id, method="POST", post_data={"targeting": json.dumps(targeting)})
+    if result:
+        print(f"Added audience {audience_id} to ad set {adset_id}")
+
+
+def set_budget(adset_id, daily_usd, cost_cap_usd=None):
+    post_data = {"daily_budget": str(int(float(daily_usd) * 100))}
+    if cost_cap_usd:
+        post_data["bid_amount"] = str(int(float(cost_cap_usd) * 100))
+    result = api_call(adset_id, method="POST", post_data=post_data)
+    if result:
+        cap_str = f", cost cap ${cost_cap_usd}" if cost_cap_usd else ""
+        print(f"Budget updated: ${daily_usd}/day{cap_str}")
+
+
+def set_placements(adset_id, keep_placements):
+    """Lock ad set to specific placements. keep_placements is comma-separated list."""
+    r = api_call(adset_id, params={"fields": "targeting"})
+    if not r:
+        return
+    targeting = r.get("targeting", {})
+
+    keep = [p.strip() for p in keep_placements.split(",")]
+
+    fb_positions = []
+    ig_positions = []
+    publishers = set()
+
+    for placement in keep:
+        if placement not in PLACEMENT_MAP:
+            print(f"Unknown placement: {placement}. Valid: {', '.join(PLACEMENT_MAP.keys())}")
+            return
+        platform, position = PLACEMENT_MAP[placement]
+        publishers.add(platform)
+        if platform == "facebook":
+            fb_positions.append(position)
+        elif platform == "instagram":
+            ig_positions.append(position)
+
+    targeting["publisher_platforms"] = list(publishers)
+    if fb_positions:
+        targeting["facebook_positions"] = fb_positions
+    if ig_positions:
+        targeting["instagram_positions"] = ig_positions
+
+    result = api_call(adset_id, method="POST", post_data={"targeting": json.dumps(targeting)})
+    if result:
+        print(f"Placements updated. Now running on: {', '.join(keep)}")
+
+
+def pause_campaign(campaign_id):
+    result = api_call(campaign_id, method="POST", post_data={"status": "PAUSED"})
+    if result:
+        print(f"Campaign {campaign_id} paused.")
+
+
 def create_campaign(name, daily_budget_usd, objective="OUTCOME_LEADS"):
-    """Create a campaign targeting the custom audience."""
     state = load_state()
     audience_id = state.get("custom_audience_id")
     if not audience_id:
-        print("Error: No custom audience found. Run 'upload-audience' first.")
+        print("No audience found. Run 'upload-audience' first.")
         return None
 
-    # Create campaign (PAUSED so you can review)
     campaign = api_call(
         f"{META_CONFIG['ad_account_id']}/campaigns",
         method="POST",
@@ -201,15 +429,13 @@ def create_campaign(name, daily_budget_usd, objective="OUTCOME_LEADS"):
     campaign_id = campaign["id"]
     print(f"Created campaign: {campaign_id} (PAUSED)")
 
-    # Create ad set targeting the custom audience
-    daily_budget_cents = int(float(daily_budget_usd) * 100)
     adset = api_call(
         f"{META_CONFIG['ad_account_id']}/adsets",
         method="POST",
         post_data={
-            "name": f"{name} - Custom Audience",
+            "name": f"{name} - Audience",
             "campaign_id": campaign_id,
-            "daily_budget": str(daily_budget_cents),
+            "daily_budget": str(int(float(daily_budget_usd) * 100)),
             "billing_event": "IMPRESSIONS",
             "optimization_goal": "LEAD_GENERATION",
             "targeting": json.dumps({"custom_audiences": [{"id": audience_id}]}),
@@ -218,84 +444,19 @@ def create_campaign(name, daily_budget_usd, objective="OUTCOME_LEADS"):
         },
     )
     if not adset:
-        print("Campaign created but ad set failed. Check Ads Manager.")
+        print("Campaign created but ad set failed.")
         return campaign_id
-    adset_id = adset["id"]
-    print(f"Created ad set: {adset_id}")
 
-    # Save state
     state.setdefault("campaigns", []).append({
         "campaign_id": campaign_id,
-        "adset_id": adset_id,
+        "adset_id": adset["id"],
         "name": name,
         "created_at": datetime.now().isoformat(),
     })
     save_state(state)
-
-    print(f"\nCampaign '{name}' created and PAUSED.")
-    print("Next: add creatives in Ads Manager, then activate.")
+    print(f"Created ad set: {adset['id']}")
+    print(f"\nCampaign '{name}' ready. Add creatives in Ads Manager then activate.")
     return campaign_id
-
-
-def list_campaigns():
-    """List all campaigns in the ad account."""
-    result = api_call(
-        f"{META_CONFIG['ad_account_id']}/campaigns",
-        params={"fields": "id,name,status,objective,daily_budget"},
-    )
-    if not result:
-        return
-
-    campaigns = result.get("data", [])
-    if not campaigns:
-        print("No campaigns found.")
-        return
-
-    print(f"{'ID':<22} {'Status':<10} {'Objective':<20} {'Name'}")
-    print("-" * 85)
-    for c in campaigns:
-        print(f"{c['id']:<22} {c.get('status', 'N/A'):<10} {c.get('objective', 'N/A'):<20} {c.get('name', 'N/A')}")
-
-
-def campaign_status(campaign_id=None):
-    """Get campaign performance stats."""
-    state = load_state()
-
-    if not campaign_id:
-        campaigns = state.get("campaigns", [])
-        if campaigns:
-            campaign_id = campaigns[-1]["campaign_id"]
-        else:
-            print("No campaign ID provided or found in state. Use --campaign-id ID")
-            return
-
-    result = api_call(
-        f"{campaign_id}/insights",
-        params={
-            "fields": "campaign_name,impressions,clicks,spend,actions,cost_per_action_type,cpc,cpm,ctr",
-            "date_preset": "last_7d",
-        },
-    )
-    if not result:
-        return
-
-    data = result.get("data", [])
-    if not data:
-        print("No data yet (campaign may be new or paused).")
-        return
-
-    for insight in data:
-        print(f"Campaign: {insight.get('campaign_name', 'N/A')}")
-        print(f"  Impressions: {insight.get('impressions', 0)}")
-        print(f"  Clicks:      {insight.get('clicks', 0)}")
-        print(f"  CTR:         {insight.get('ctr', 'N/A')}%")
-        print(f"  CPC:         ${insight.get('cpc', 'N/A')}")
-        print(f"  CPM:         ${insight.get('cpm', 'N/A')}")
-        print(f"  Spend:       ${insight.get('spend', 'N/A')}")
-
-        actions = insight.get("actions", [])
-        for action in actions:
-            print(f"  {action['action_type']}: {action['value']}")
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
@@ -308,40 +469,83 @@ if __name__ == "__main__":
     command = sys.argv[1]
 
     if not META_CONFIG["access_token"]:
-        print("Error: META_ACCESS_TOKEN not set.")
-        print("Run: export META_ACCESS_TOKEN='your-token-here'")
+        print("Error: META_ACCESS_TOKEN not set. Run: export META_ACCESS_TOKEN='your-token'")
         sys.exit(1)
 
-    if command == "upload-audience":
-        min_units = 0
-        if "--min-units" in sys.argv:
-            idx = sys.argv.index("--min-units")
-            min_units = int(sys.argv[idx + 1])
-        upload_audience(min_units=min_units)
+    if not META_CONFIG["ad_account_id"]:
+        print("Error: META_AD_ACCOUNT_ID not set. Run: export META_AD_ACCOUNT_ID='act_XXXXX'")
+        sys.exit(1)
 
-    elif command == "create-campaign":
-        name = "Prospect Targeting"
-        budget = 20.0
-        if "--name" in sys.argv:
-            idx = sys.argv.index("--name")
-            name = sys.argv[idx + 1]
-        if "--daily-budget" in sys.argv:
-            idx = sys.argv.index("--daily-budget")
-            budget = float(sys.argv[idx + 1])
-        create_campaign(name, budget)
+    if command == "status":
+        status(
+            campaign_id=get_arg("--campaign-id"),
+            days=int(get_arg("--days", 7)),
+        )
+
+    elif command == "breakdown":
+        breakdown(
+            campaign_id=get_arg("--campaign-id"),
+            days=int(get_arg("--days", 30)),
+        )
 
     elif command == "list-campaigns":
         list_campaigns()
 
-    elif command == "status":
-        cid = None
-        if "--campaign-id" in sys.argv:
-            idx = sys.argv.index("--campaign-id")
-            cid = sys.argv[idx + 1]
-        campaign_status(cid)
+    elif command == "list-audiences":
+        list_audiences()
 
-    elif command == "update-audience":
-        upload_audience()
+    elif command in ("upload-audience", "update-audience"):
+        upload_audience(
+            file_path=get_arg("--file"),
+            name=get_arg("--name"),
+            min_units=int(get_arg("--min-units", 0)),
+        )
+
+    elif command == "create-lookalike":
+        audience_id = get_arg("--audience-id")
+        country = get_arg("--country", "US")
+        ratio = float(get_arg("--ratio", 0.01))
+        if not audience_id:
+            print("Usage: create-lookalike --audience-id ID --country US --ratio 0.01")
+            sys.exit(1)
+        create_lookalike(audience_id, country, ratio)
+
+    elif command == "add-audience":
+        adset_id = get_arg("--adset-id")
+        audience_id = get_arg("--audience-id")
+        if not adset_id or not audience_id:
+            print("Usage: add-audience --adset-id ID --audience-id ID")
+            sys.exit(1)
+        add_audience(adset_id, audience_id)
+
+    elif command == "set-budget":
+        adset_id = get_arg("--adset-id")
+        daily = get_arg("--daily")
+        if not adset_id or not daily:
+            print("Usage: set-budget --adset-id ID --daily 150 [--cost-cap 20]")
+            sys.exit(1)
+        set_budget(adset_id, daily, get_arg("--cost-cap"))
+
+    elif command == "set-placements":
+        adset_id = get_arg("--adset-id")
+        keep = get_arg("--keep")
+        if not adset_id or not keep:
+            print("Usage: set-placements --adset-id ID --keep 'facebook_feed,instagram_feed,instagram_stories'")
+            print(f"Valid placements: {', '.join(PLACEMENT_MAP.keys())}")
+            sys.exit(1)
+        set_placements(adset_id, keep)
+
+    elif command == "pause-campaign":
+        cid = get_arg("--id")
+        if not cid:
+            print("Usage: pause-campaign --id CAMPAIGN_ID")
+            sys.exit(1)
+        pause_campaign(cid)
+
+    elif command == "create-campaign":
+        name = get_arg("--name", "Prospect Targeting")
+        budget = get_arg("--daily-budget", 20.0)
+        create_campaign(name, budget)
 
     else:
         print(f"Unknown command: {command}")
