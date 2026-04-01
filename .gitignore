@@ -19,3 +19,13 @@ Thumbs.db
 # OpenClaw
 .openclaw/
 memory/
+
+# Creative output (generated images, brand assets, previews)
+creatives/
+!creatives/.gitkeep
+
+# Claude Code
+.claude/
+
+# Brand data (downloaded assets, profiles — stored locally)
+~/.clawdbot/

@@ -16,6 +16,11 @@ Usage:
     python meta_ads.py create-campaign --name NAME --daily-budget AMOUNT
     python meta_ads.py calendly-report [--days 30]
     python meta_ads.py autosync [--target-cpl 15] [--max-daily 200] [--min-daily 20] [--dry-run]
+
+Creative generation (separate script):
+    python creative_gen.py extract-brand --file website.html [--url https://yoursite.com]
+    python creative_gen.py create-creatives --prompt "carousel about X" [--slides 5] [--ratio 4:5]
+    python creative_gen.py refine --slide slide_3.html --instruction "fix alignment"
 """
 
 import csv
